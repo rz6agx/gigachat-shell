@@ -67,6 +67,7 @@ history_lock_acquire() {
     while ! mkdir "$history_lock_dir" 2>/dev/null; do
         owner=$(cat "$history_lock_pid_file" 2>/dev/null) || owner=""
         if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+            # Живой владелец — ждём вплоть до таймаута, каталог не трогаем.
             if [ "$waited" -ge 100 ]; then
                 echo "Предупреждение: история диалога заблокирована (pid $owner); запись истории пропущена." >&2
                 return 1
@@ -75,17 +76,31 @@ history_lock_acquire() {
             waited=$((waited + 1))
             continue
         fi
-        # Владелец мёртв ИЛИ каталог брошен в окне между mkdir и записью
-        # pid после краха владельца. Даём живому владельцу 0,2 с дописать
-        # pid, прежде чем снимать каталог, иначе снимаем брошенный лок.
-        sleep 0.2
-        owner=$(cat "$history_lock_pid_file" 2>/dev/null) || owner=""
-        if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
-            continue
+        # PID отсутствует или процесс мёртв. Каталог сам по себе — не признак
+        # брошенной блокировки: владелец мог не успеть записать pid (окно между
+        # mkdir и printf) или погибнуть между ними. Снимаем каталог только по
+        # PID-файлу с действительно завершившимся процессом — иначе ждём как
+        # живого владельца и по истечении таймаута пропускаем историю без
+        # изменения результата запроса. Чужую живую блокировку не удаляем.
+        if [ -n "$owner" ]; then
+            # Владелец мёртв при читаемом PID — восстанавливаем (крах владельца).
+            rm -rf "$history_lock_dir" 2>/dev/null
+        else
+            if [ "$waited" -ge 100 ]; then
+                echo "Предупреждение: история диалога заблокирована (pid неизвестен); запись истории пропущена." >&2
+                return 1
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
         fi
-        rm -rf "$history_lock_dir" 2>/dev/null
     done
-    printf '%s\n' $$ > "$history_lock_pid_file" 2>/dev/null || true
+    # Подтверждаем владение: не удалось записать pid — в критическую секцию
+    # не входим, каталог освобождаем, чтобы не оставить брошенный лок.
+    printf '%s\n' $$ > "$history_lock_pid_file" 2>/dev/null || {
+        rm -rf "$history_lock_dir" 2>/dev/null
+        echo "Предупреждение: не удалось подтвердить владение блокировкой истории; запись истории пропущена." >&2
+        return 1
+    }
     return 0
 }
 
