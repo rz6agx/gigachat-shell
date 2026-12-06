@@ -53,6 +53,46 @@ TOKEN_CACHE="$CACHE_DIR/gigachat_token"
 HIST_DIR="$CACHE_DIR"
 HISTORY_FILE="$HIST_DIR/gigachat_history_$PPID"
 
+# Блокировка записи истории — только критическая секция save_history,
+# сетевой запрос не блокируется. Предотвращает потерю параллельного
+# обмена (перечитываем файл под блокировкой вместо устаревшего снимка),
+# но НЕ гарантирует, что каждый из параллельных запросов увидит обмен
+# соседнего: payload собирается со снимка файла до отправки запроса.
+history_lock_dir="${HIST_DIR}/.gigachat_history_${PPID}.lock"
+history_lock_pid_file="${history_lock_dir}/pid"
+
+history_lock_acquire() {
+    local waited=0 owner
+
+    while ! mkdir "$history_lock_dir" 2>/dev/null; do
+        owner=$(cat "$history_lock_pid_file" 2>/dev/null) || owner=""
+        if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+            if [ "$waited" -ge 100 ]; then
+                echo "Предупреждение: история диалога заблокирована (pid $owner); запись истории пропущена." >&2
+                return 1
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+            continue
+        fi
+        # Владелец мёртв ИЛИ каталог брошен в окне между mkdir и записью
+        # pid после краха владельца. Даём живому владельцу 0,2 с дописать
+        # pid, прежде чем снимать каталог, иначе снимаем брошенный лок.
+        sleep 0.2
+        owner=$(cat "$history_lock_pid_file" 2>/dev/null) || owner=""
+        if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+            continue
+        fi
+        rm -rf "$history_lock_dir" 2>/dev/null
+    done
+    printf '%s\n' $$ > "$history_lock_pid_file" 2>/dev/null || true
+    return 0
+}
+
+history_lock_release() {
+    rm -rf "$history_lock_dir" 2>/dev/null
+}
+
 # Разбор потока SSE: data: {...} -> текст дельты.
 SSE_FILTER='select(startswith("data: ")) | ltrimstr("data: ") | fromjson? | .choices[0].delta.content? // empty'
 
@@ -77,7 +117,15 @@ make_tmp() {
 }
 
 # Экранирование значения для конфигурационного файла curl.
+# Перевод строки в значении — не конфигурируемый случай: не даём ему
+# превратиться в дополнительную директиву конфига.
 curl_escape() {
+    case "$1" in
+        *$'\n'*)
+            echo "Ошибка: значение для curl-конфига содержит перевод строки." >&2
+            return 1
+            ;;
+    esac
     printf '%s' "$1" | sed 's/[\\"]/\\&/g'
 }
 
@@ -97,7 +145,9 @@ prune_history() {
     [ -d "$HIST_DIR" ] || return 0
 
     for file in "$HIST_DIR"/gigachat_history_*; do
-        # Только обычные файлы, не симлинки и не чужие файлы.
+        # Только обычные файлы: симлинки (даже на существующий файл) и каталоги
+        # пропускаем — блокировка записи живёт в каталоге .gigachat_history_*.lock
+        # (точка в начале имени — glob gigachat_history_* его не видит в принципе).
         [ -f "$file" ] || continue
         [ -L "$file" ] && continue
         [ -O "$file" ] || continue
@@ -125,36 +175,48 @@ load_history() {
 
 # История перезаписывается целиком: контекст отправленного запроса + новый обмен.
 # Большие вопрос и ответ передаются в jq через файлы (--rawfile), а не аргументами.
+# Под блокировкой перечитываем текущий файл: параллельный вызов мог уже
+# дописать свой обмен — сохраняем его, а не затираем устаревшим снимком.
+# Блокировку снимаем всегда: и при успехе, и при ошибке записи.
 save_history() {
-    local history=$1 user=$2 assistant=$3
-    local tmp err_tmp user_tmp assistant_tmp
+    local user=$1 assistant=$2
+    local tmp err_tmp user_tmp assistant_tmp current_history
+
+    history_lock_acquire || return 0
 
     tmp=$(mktemp "$HIST_DIR/.gigachat_history_${PPID}.XXXXXX" 2>/dev/null) || {
+        history_lock_release
         echo "Предупреждение: не удалось создать временный файл истории." >&2
         return 1
     }
     TMP_FILES+=("$tmp")
 
     user_tmp=$(make_tmp) || {
+        history_lock_release
         echo "Предупреждение: не удалось создать временный файл истории." >&2
         return 1
     }
     assistant_tmp=$(make_tmp) || {
+        history_lock_release
         echo "Предупреждение: не удалось создать временный файл истории." >&2
         return 1
     }
     err_tmp=$(make_tmp) || err_tmp=/dev/null
 
     if ! printf '%s' "$user" > "$user_tmp"; then
+        history_lock_release
         echo "Предупреждение: не удалось сохранить историю диалога." >&2
         return 1
     fi
     if ! printf '%s' "$assistant" > "$assistant_tmp"; then
+        history_lock_release
         echo "Предупреждение: не удалось сохранить историю диалога." >&2
         return 1
     fi
 
-    if printf '%s' "$history" | jq -c \
+    # Текущее состояние файла под блокировкой: снимок из payload мог устареть.
+    current_history=$(load_history)
+    if printf '%s' "$current_history" | jq -c \
         --rawfile u "$user_tmp" \
         --rawfile a "$assistant_tmp" \
         --argjson max "$MAX_HISTORY_PAIRS" '
@@ -162,12 +224,15 @@ save_history() {
             | $all[([0, ($all | length) - (2 * $max)] | max):]
         ' > "$tmp" 2> "$err_tmp"; then
         if mv -f "$tmp" "$HISTORY_FILE"; then
+            history_lock_release
             return 0
         fi
+        history_lock_release
         echo "Предупреждение: не удалось обновить файл истории." >&2
         return 1
     fi
 
+    history_lock_release
     echo "Предупреждение: не удалось сохранить историю диалога." >&2
     if [ -s "$err_tmp" ]; then
         sed 's/^/  /' "$err_tmp" >&2
@@ -197,16 +262,21 @@ get_access_token() {
         return 1
     fi
 
-    local resp cfg http
+    local resp cfg http esc_url esc_rquid esc_cred
+
+    esc_url=$(curl_escape "$OAUTH_URL") || return 1
+    esc_rquid=$(curl_escape "$rquid") || return 1
+    esc_cred=$(curl_escape "$GIGACHAT_CREDENTIALS") || return 1
+
     resp=$(make_tmp) || { echo "Ошибка: нет доступного временного файла." >&2; return 1; }
     cfg=$(make_tmp) || { echo "Ошибка: нет доступного временного файла." >&2; return 1; }
 
     # Заголовки передаются через конфиг curl, чтобы ключ не был виден в ps.
     {
-        printf 'url = "%s"\n' "$(curl_escape "$OAUTH_URL")"
+        printf 'url = "%s"\n' "$esc_url"
         printf 'header = "Accept: application/json"\n'
-        printf 'header = "RqUID: %s"\n' "$(curl_escape "$rquid")"
-        printf 'header = "Authorization: Basic %s"\n' "$(curl_escape "$GIGACHAT_CREDENTIALS")"
+        printf 'header = "RqUID: %s"\n' "$esc_rquid"
+        printf 'header = "Authorization: Basic %s"\n' "$esc_cred"
         printf 'header = "Content-Type: application/x-www-form-urlencoded"\n'
         printf 'data = "scope=GIGACHAT_API_PERS"\n'
     } > "$cfg"
@@ -249,10 +319,13 @@ stream_chat() {
 
     cfg=$(make_tmp) || return 1
 
+    esc_url=$(curl_escape "$BASE_URL") || return 1
+    esc_token=$(curl_escape "$token") || return 1
+
     {
-        printf 'url = "%s/v1/chat/completions"\n' "$(curl_escape "$BASE_URL")"
+        printf 'url = "%s/v1/chat/completions"\n' "$esc_url"
         printf 'header = "Accept: application/json"\n'
-        printf 'header = "Authorization: Bearer %s"\n' "$(curl_escape "$token")"
+        printf 'header = "Authorization: Bearer %s"\n' "$esc_token"
     } > "$cfg"
 
     : > "$OUT_FILE"
@@ -277,6 +350,26 @@ response_code() {
     awk '/^HTTP\// { code=$2 } END { if (code != "") print code }' "$HDR_FILE" 2>/dev/null
 }
 
+# Обрыв потока: часть ответа могла быть уже реально выведена (OUT_FILE
+# наполняет tee после jq, т.е. это байты, ушедшие в stdout), а не просто
+# полученные SSE-данные. curl_rc=0 без data: [DONE] — тоже обрыв: сервер
+# закрыл соединение посреди потока (curl_rc=0, EOF). История при неполном
+# ответе не сохраняется — save_history при выходе с кодом 1 не вызывается.
+stream_failed() {
+    local curl_rc=$1
+    local http_code
+
+    http_code=$(response_code)
+    if [ -s "$OUT_FILE" ] && { [ "$curl_rc" -ne 0 ] || ! grep -aq 'data: \[DONE\]' "$RAW_FILE" 2>/dev/null; }; then
+        echo "Ошибка: поток оборван, ответ неполный (HTTP ${http_code:-?})." >&2
+        head -c 500 "$RAW_FILE" >&2 2>/dev/null
+        echo >&2
+    else
+        echo "Ошибка: не удалось подключиться к API GigaChat." >&2
+    fi
+    exit 1
+}
+
 prune_history
 
 # ==============================================================
@@ -284,6 +377,9 @@ prune_history
 # ==============================================================
 CUSTOM_SYSTEM_PROMPT=""
 USE_HISTORY=0
+READING_INPUT=0
+
+trap 'if [ "${READING_INPUT:-0}" -eq 1 ]; then echo -e "\nВвод прерван." >&2; else echo -e "\nПрервано." >&2; fi; exit 130' INT
 
 while getopts ":s:mh" opt; do
     case $opt in
@@ -318,7 +414,9 @@ else
     if [ -t 0 ]; then
         echo "Введите запрос (завершите ввод нажатием Ctrl+D для отправки):" >&2
     fi
+    READING_INPUT=1
     USER_PROMPT=$(cat)
+    READING_INPUT=0
 fi
 
 if [ -z "$USER_PROMPT" ]; then
@@ -398,11 +496,20 @@ if [ -z "$ACCESS_TOKEN" ]; then
 fi
 
 if ! stream_chat "$ACCESS_TOKEN"; then
-    echo "Ошибка: не удалось подключиться к API GigaChat." >&2
-    exit 1
+    stream_failed $?
 fi
 
 HTTP_CODE=$(response_code)
+
+# curl_rc=0, но текст уже выведен, а data: [DONE] в сыром потоке нет —
+# сервер закрыл соединение посреди потока. Ответ неполный, в историю
+# его не пишем (до save_history не доходим).
+if [ -s "$OUT_FILE" ] && ! grep -aq 'data: \[DONE\]' "$RAW_FILE" 2>/dev/null; then
+    echo "Ошибка: поток оборван, ответ неполный (HTTP ${HTTP_CODE:-?})." >&2
+    head -c 500 "$RAW_FILE" >&2 2>/dev/null
+    echo >&2
+    exit 1
+fi
 
 # Токен мог быть отозван или протухнуть раньше срока — обновляем и повторяем один раз.
 if [ "$HTTP_CODE" = "401" ]; then
@@ -413,18 +520,24 @@ if [ "$HTTP_CODE" = "401" ]; then
         exit 1
     fi
     if ! stream_chat "$ACCESS_TOKEN"; then
-        echo "Ошибка: не удалось подключиться к API GigaChat." >&2
-        exit 1
+        stream_failed $?
     fi
     HTTP_CODE=$(response_code)
+    if [ -s "$OUT_FILE" ] && ! grep -aq 'data: \[DONE\]' "$RAW_FILE" 2>/dev/null; then
+        echo "Ошибка: поток оборван, ответ неполный (HTTP ${HTTP_CODE:-?})." >&2
+        head -c 500 "$RAW_FILE" >&2 2>/dev/null
+        echo >&2
+        exit 1
+    fi
 fi
 
 AI_TEXT=""
 
 if [ -s "$OUT_FILE" ]; then
     AI_TEXT=$(cat "$OUT_FILE")
-    # Стриминг печатает без завершающего перевода строки.
-    printf '\n'
+    # Стриминг печатает без завершающего перевода строки; пайп мог уже
+    # закрыть приёмник — сообщение об ошибке здесь не нужно (N-03).
+    printf '\n' 2>/dev/null || true
 elif [ "$HTTP_CODE" = "200" ]; then
     # Поток не распознан (прокси мог отключить SSE) — пробуем цельный JSON-ответ.
     AI_TEXT=$(jq -r '.choices[0].message.content // empty' "$RAW_FILE" 2>/dev/null)
@@ -446,6 +559,7 @@ if [ -z "$AI_TEXT" ]; then
     exit 1
 fi
 
-# История — часть результата: при ошибке save_history выводит предупреждение,
-# а ненулевой код возврата сигнализирует, что следующий -m не увидит этот обмен.
-save_history "$HISTORY_JSON" "$USER_PROMPT" "$AI_TEXT"
+# История — часть результата: при ошибке сохранения выводится предупреждение
+# и код возврата 1 (следующий -m не увидит этот обмен); при заблокированной
+# истории — предупреждение, запись пропускается, результат запроса не меняется.
+save_history "$USER_PROMPT" "$AI_TEXT"
